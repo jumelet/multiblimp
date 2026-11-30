@@ -4,8 +4,16 @@ Directory layout expected:
     {pair_dir}/{deprel}/{lang}.parquet
 
 HuggingFace layout produced:
-    subset  = ISO-639 language code
-    split   = deprel name
+    {lang}/{deprel}-00000-of-00001.parquet  subset = ISO-639 language code, split = deprel name
+    all.parquet                             subset "all" (the default), all languages in one file,
+                                            with a single split (named "train" by HF, as in MultiBLiMP 1.0)
+
+The "all" subset exists for downloading everything: as one file rather than >2000 small
+ones, which gets rate-limited by HF. The data is stored twice, but downloaded once.
+
+Rows are sorted by language and deprel, and keep their order in pair_dir within a
+(lang, deprel). The position of a pair within its (lang, deprel) is its doc_id, by which
+model scores are merged back onto the pairs (see eval_lm/word_order.py).
 """
 
 import argparse
@@ -75,9 +83,10 @@ def upload(pair_dir: str, dataset_name: str, delete_prior_files: bool = False) -
 
     # Write everything locally and upload in a single commit: pushing each subset
     # separately with push_to_hub hits the HF limit of 128 commits per hour.
-    # File layout matches push_to_hub: {lang}/{deprel}-00000-of-00001.parquet
+    # File layout of the language subsets matches push_to_hub: {lang}/{deprel}-00000-of-00001.parquet
     with tempfile.TemporaryDirectory() as tmp_dir:
-        configs = []
+        configs = [{"config_name": "all", "data_files": "all.parquet", "default": True}]
+        all_dfs = []
         for lang, deprel_map in tqdm(
             sorted(lang_data.items()), desc="Writing subsets"
         ):
@@ -89,7 +98,11 @@ def upload(pair_dir: str, dataset_name: str, delete_prior_files: bool = False) -
                     os.path.join(tmp_dir, path_in_repo)
                 )
                 data_files.append({"split": deprel, "path": path_in_repo})
+                all_dfs.append(df)
             configs.append({"config_name": lang, "data_files": data_files})
+        Dataset.from_pandas(pd.concat(all_dfs, ignore_index=True), preserve_index=False).to_parquet(
+            os.path.join(tmp_dir, "all.parquet")
+        )
 
         # The YAML header of the dataset card tells HF which files form which
         # subset/split.

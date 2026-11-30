@@ -7,9 +7,9 @@ takes far longer than the scoring itself.
 Each sentence is scored by its log-probability conditioned only on BOS/EOT, and
 a pair counts as correct if the original sentence is more likely than the
 swapped one. Scores are stored per pair as (lang, deprel, doc_id, sen_logprob,
-swapped_sen_logprob), where doc_id is the row index within the split. This
-matches the row order of the {lang}/{deprel} parquet files of the dataset, so
-the scores can be merged back onto the full pair data on (lang, deprel, doc_id).
+swapped_sen_logprob), where doc_id is the position of the pair within its
+(lang, deprel) in the dataset files (see word_order/huggingface.py), so the scores
+can be merged back onto the full pair data on (lang, deprel, doc_id).
 
 HF_HOME must be set before importing this module, as it imports transformers.
 """
@@ -26,13 +26,13 @@ from tqdm import tqdm
 
 
 def download_pairs(dataset: str, langs: list[str] | None = None) -> str:
-    """Download the {lang}/{deprel}-00000-of-00001.parquet files of the current
-    revision of the dataset into the HF cache (only the files not there yet), and
-    return the local snapshot folder.
+    """Download the {lang}/{deprel}-00000-of-00001.parquet files of the given languages,
+    or the single all.parquet if langs is None, of the current revision of the dataset into
+    the HF cache (only the files not there yet), and return the local snapshot folder.
 
-    Few parallel downloads: the datasets consist of >1000 small files, and many
-    jobs downloading them at once with many workers get rate-limited by HF."""
-    patterns = [f"{lang}/*.parquet" for lang in langs] if langs else ["*/*.parquet"]
+    Few parallel downloads: a language has up to 17 small files, and many jobs downloading
+    them at once with many workers get rate-limited by HF."""
+    patterns = [f"{lang}/*.parquet" for lang in langs] if langs else ["all.parquet"]
     return snapshot_download(
         dataset,
         repo_type="dataset",
@@ -43,16 +43,17 @@ def download_pairs(dataset: str, langs: list[str] | None = None) -> str:
 
 
 def load_pairs(dataset: str, langs: list[str] | None = None) -> pd.DataFrame:
-    """Download the pair files of the dataset (see download_pairs) and concatenate them."""
-    local_dir = download_pairs(dataset, langs)
+    """Download the pair files of the dataset (see download_pairs) and concatenate them.
 
-    dfs = []
-    for path in tqdm(sorted(Path(local_dir).glob("*/*.parquet"))):
-        df = pd.read_parquet(path, columns=["sen_str", "swapped_sen_str", "lang", "deprel"])
-        df["doc_id"] = range(len(df))
-        dfs.append(df)
+    doc_id is the position of a pair within its (lang, deprel): its row index in the
+    {lang}/{deprel} file, and the same in all.parquet, which keeps the pairs in that order."""
+    local_dir = Path(download_pairs(dataset, langs))
+    paths = sorted(p for lang in langs for p in local_dir.glob(f"{lang}/*.parquet")) if langs else [local_dir / "all.parquet"]
 
-    return pd.concat(dfs, ignore_index=True)
+    columns = ["sen_str", "swapped_sen_str", "lang", "deprel"]
+    pairs = pd.concat([pd.read_parquet(path, columns=columns) for path in tqdm(paths)], ignore_index=True)
+    pairs["doc_id"] = pairs.groupby(["lang", "deprel"], sort=False).cumcount()
+    return pairs
 
 
 def score_sentences(lm: HFLM, sentences: list[str]) -> dict[str, float]:
