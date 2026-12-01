@@ -41,7 +41,7 @@ udlang2iso639 = {
     "Guajajara": "Guajajára",
     "Gwichin": "Gwich'in",
     "Kadiweu": "Kadiwéu",
-    "Karo": "Karo (Ethiopia)",
+    "Karo": "Karo (Brazil)",  # UD_Karo-TuDeT: the Tupian language of Rondônia (arr), not the Omotic one (kxh)
     "Kiche": "K'iche'",
     "Komi Permyak": "Komi-Permyak",
     "Komi Zyrian": "Komi-Zyrian",
