@@ -61,3 +61,44 @@ def get_linguameta(codes: list[str], with_details: bool = False) -> dict[str, di
         mapping[code] = info
 
     return mapping
+
+
+# Living languages not in LinguaMeta, and languages counted under another code
+UNKNOWN_LIVING = {"qpm", "suan1234"}  # Pomak (private-use code), Naga (Glottocode not in LinguaMeta)
+SPEAKER_FALLBACK = {"tgl": "fil"}  # Tagalog is counted under Filipino
+
+
+def speaker_numbers(langs: list[str]) -> pd.DataFrame:
+    """
+    Estimated number of speakers and extinctness per language (ISO 639-3 code or Glottocode).
+
+    Historical languages are mostly absent from LinguaMeta and are counted as extinct, as are
+    the ones it marks "Extinct". Languages without a LinguaMeta speaker estimate fall back on
+    their macrolanguage or on SPEAKER_FALLBACK; living languages with no estimate at all get NaN.
+    """
+    linguameta = get_linguameta(langs)
+    lm = load_linguameta()
+    by_bcp = lm.set_index("bcp_47_code").estimated_number_of_speakers
+    by_iso = lm[lm.iso_639_3_code != ""].set_index("iso_639_3_code").estimated_number_of_speakers
+
+    def n_speakers(lang):
+        if lang not in linguameta:
+            return float("nan")
+        info = linguameta[lang]
+        if pd.notna(info["estimated_number_of_speakers"]):
+            return float(info["estimated_number_of_speakers"])
+        if info["macrolanguage_bcp_47_code"]:
+            return float(by_bcp[info["macrolanguage_bcp_47_code"]])
+        if lang in SPEAKER_FALLBACK:
+            return float(by_iso[SPEAKER_FALLBACK[lang]])
+        return float("nan")
+
+    extinct = {
+        lang: (lang not in linguameta and lang not in UNKNOWN_LIVING)
+        or (lang in linguameta and linguameta[lang]["endangerment_status"] == "Extinct")
+        for lang in langs
+    }
+    return pd.DataFrame(
+        {"n_speakers": [n_speakers(lang) for lang in langs], "extinct": [extinct[lang] for lang in langs]},
+        index=pd.Index(langs, name="lang"),
+    )
