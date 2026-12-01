@@ -38,16 +38,23 @@ B: {sen_b}
 
 Which sentence is grammatical? Answer with only the letter A or B."""
 
+# Without the name of the language, so the model can't answer from what it knows about the
+# language's word order in general
+PROMPT_NO_LANGUAGE = PROMPT.replace(" in {language}", "")
+
 PROMPT_COLUMNS = ["lang", "deprel", "doc_id", "language", "original_is_a", "gold", "prompt"]
 
 
-def build_prompts(pairs: pd.DataFrame, seed: int = 0) -> pd.DataFrame:
+def build_prompts(pairs: pd.DataFrame, seed: int = 0, name_language: bool = True) -> pd.DataFrame:
     """The prompt of each pair (columns lang, deprel, doc_id, sen_str, swapped_sen_str).
 
     Whether the original sentence is A or B is random, but fixed per pair (seeded by seed, lang,
     deprel and doc_id), so a pair gets the same order whatever subset of pairs it is in.
-    Adds the columns language, original_is_a, gold and prompt.
+    Adds the columns language, original_is_a, gold and prompt. With name_language=False the
+    prompt doesn't say which language the sentences are in (PROMPT_NO_LANGUAGE); the A/B order is
+    the same either way.
     """
+    template = PROMPT if name_language else PROMPT_NO_LANGUAGE
     names = language_names(sorted(pairs.lang.unique()))
     prompts = pairs.copy()
     prompts["language"] = prompts.lang.map(names)
@@ -55,7 +62,7 @@ def build_prompts(pairs: pd.DataFrame, seed: int = 0) -> pd.DataFrame:
                                 for row in prompts.itertuples()]
     prompts["gold"] = prompts.original_is_a.map({True: "A", False: "B"})
     prompts["prompt"] = [
-        PROMPT.format(language=row.language,
+        template.format(language=row.language,
                       sen_a=row.sen_str if row.original_is_a else row.swapped_sen_str,
                       sen_b=row.swapped_sen_str if row.original_is_a else row.sen_str)
         for row in prompts.itertuples()
@@ -115,7 +122,7 @@ def _empty_fields(include_thoughts: bool) -> dict:
 
 
 def _results(prompts: pd.DataFrame, rows: list[dict], model: str, thinking_level: str,
-             save_to: str | None) -> pd.DataFrame:
+             name_language: bool, save_to: str | None) -> pd.DataFrame:
     """Combine prompts with the response fields (in the same order), score and optionally save."""
     results = prompts[PROMPT_COLUMNS].reset_index(drop=True)
     results = pd.concat([results, pd.DataFrame(rows)], axis=1)
@@ -123,6 +130,7 @@ def _results(prompts: pd.DataFrame, rows: list[dict], model: str, thinking_level
     results["correct"] = results.answer == results.gold
     results["model"] = model
     results["thinking_level"] = thinking_level
+    results["name_language"] = name_language
     if save_to is not None:
         Path(save_to).parent.mkdir(parents=True, exist_ok=True)
         results.to_parquet(save_to)
@@ -134,6 +142,7 @@ def evaluate_pairs_sequential(
     model: str = "gemini-3.1-flash-lite",
     thinking_level: str = "minimal",
     seed: int = 0,
+    name_language: bool = True,
     save_to: str | None = None,
     include_thoughts: bool = False,
     temperature: float = 1.0,
@@ -147,7 +156,8 @@ def evaluate_pairs_sequential(
     word_order.load_pairs). thinking_level: "minimal" (Gemini 3.x Flash and Flash-Lite), "low",
     "medium" or "high"; Gemini 4 models don't accept "minimal". max_output_tokens includes the
     thinking tokens. With include_thoughts, a summary of the thinking is kept (not the thinking
-    itself, which the API doesn't return).
+    itself, which the API doesn't return). name_language: whether the prompt names the language
+    (see build_prompts).
 
     Returns per pair: lang, deprel, doc_id, language, original_is_a, gold, prompt, raw_answer, answer
     ("A", "B" or None if unparseable), correct, finish_reason, prompt_tokens, thought_tokens,
@@ -156,7 +166,7 @@ def evaluate_pairs_sequential(
     """
     client = genai.Client()  # API key from GEMINI_API_KEY
     config = generation_config(thinking_level, include_thoughts, temperature, top_p, top_k, max_output_tokens)
-    prompts = build_prompts(pairs, seed)
+    prompts = build_prompts(pairs, seed, name_language)
 
     rows = []
     for row in tqdm(prompts.itertuples(), total=len(prompts)):
@@ -169,7 +179,7 @@ def evaluate_pairs_sequential(
             result.update(_response_fields(response, include_thoughts))
         rows.append(result)
 
-    return _results(prompts, rows, model, thinking_level, save_to)
+    return _results(prompts, rows, model, thinking_level, name_language, save_to)
 
 
 def submit_batch_evaluation(
@@ -178,6 +188,7 @@ def submit_batch_evaluation(
     model: str = "gemini-3.1-flash-lite",
     thinking_level: str = "minimal",
     seed: int = 0,
+    name_language: bool = True,
     include_thoughts: bool = False,
     temperature: float = 1.0,
     top_p: float = 0.95,
@@ -200,7 +211,7 @@ def submit_batch_evaluation(
     config = generation_config(thinking_level, include_thoughts, temperature, top_p, top_k, max_output_tokens)
     # In the request JSON, the settings of GenerateContentConfig form the generationConfig
     config_json = config.model_dump(mode="json", exclude_none=True, by_alias=True)
-    prompts = build_prompts(pairs, seed).reset_index(drop=True)
+    prompts = build_prompts(pairs, seed, name_language).reset_index(drop=True)
     prompts[PROMPT_COLUMNS].to_parquet(job_dir / "prompts.parquet")
     with open(job_dir / "requests.jsonl", "w") as f:
         for i, prompt in enumerate(prompts.prompt):
@@ -213,7 +224,7 @@ def submit_batch_evaluation(
     job = client.batches.create(model=model, src=uploaded.name, config={"display_name": job_dir.name})
 
     settings = {"job_name": job.name, "input_file": uploaded.name, "model": model, "thinking_level": thinking_level,
-                "include_thoughts": include_thoughts, "seed": seed, "n_requests": len(prompts),
+                "include_thoughts": include_thoughts, "seed": seed, "name_language": name_language, "n_requests": len(prompts),
                 "config": config_json}
     (job_dir / "job.json").write_text(json.dumps(settings, indent=2))
     print(f"Submitted {len(prompts)} requests as {job.name} ({job.state.name})")
@@ -264,4 +275,5 @@ def collect_batch_evaluation(job_dir: str, save_to: str | None = None) -> pd.Dat
     if missing:
         print(f"{missing} of {len(rows)} requests have no output")
 
-    return _results(prompts, rows, settings["model"], settings["thinking_level"], save_to)
+    return _results(prompts, rows, settings["model"], settings["thinking_level"],
+                    settings.get("name_language", True), save_to)
