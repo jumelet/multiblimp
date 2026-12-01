@@ -75,10 +75,16 @@ def score_model(repo_id: str, pairs: pd.DataFrame, batch_size="auto:4", max_batc
     """sen_logprob and swapped_sen_logprob of the pairs by one model."""
     import torch
     from lm_eval.models.huggingface import HFLM
+    from transformers import PreTrainedTokenizerFast
 
     from eval_lm.word_order import score_sentences
 
-    lm = HFLM(pretrained=repo_id, batch_size=batch_size, max_batch_size=max_batch_size, softmax_dtype="float32")
+    # The Goldfish tokenizer_config names AlbertTokenizer, whose constructor fails in newer transformers
+    # ("Expected Union[Tuple[str, int], ...] while processing 'special_tokens'"); the generic fast tokenizer
+    # loads the same tokenizer.json and gives identical token ids, with [CLS] as BOS.
+    tokenizer = PreTrainedTokenizerFast.from_pretrained(repo_id)
+    lm = HFLM(pretrained=repo_id, tokenizer=tokenizer, batch_size=batch_size, max_batch_size=max_batch_size,
+              softmax_dtype="float32")
     sen2logprob = score_sentences(lm, pairs.sen_str.tolist() + pairs.swapped_sen_str.tolist())
     del lm
     torch.cuda.empty_cache()
