@@ -114,3 +114,87 @@ def eval_lm(
     print(f"Saved scores to {output_path}", flush=True)
 
     return scores
+
+
+# The columns of a Gemini results file (eval_lm.google_api) that the prompted evaluation uses
+PROMPT_COLUMNS = ["lang", "deprel", "doc_id", "language", "original_is_a", "gold", "prompt", "name_language"]
+
+
+def eval_lm_prompted(
+    model: str,
+    prompt_files: list[str],
+    output_dir: str,
+    langs: list[str] | None = None,
+    batch_size: int | str = "auto:8",
+    max_batch_size: int = 1024,
+    dtype: str = "auto",
+    parallelize: bool | None = None,
+) -> list[pd.DataFrame]:
+    """Evaluate an instruction-tuned model the way Gemini was (eval_lm.google_api): with the exact prompts
+    of Gemini results files (two sentences as A and B, asking which one is grammatical), each as a single
+    user turn in the model's chat template, with thinking off (the template's default). Instead of sampling
+    an answer, the log-probabilities of "A" and "B" as the first answer token are scored, in one forward
+    pass per prompt; the answer is the more likely letter.
+
+    Each prompt file is one mode (with or without the language name, its name_language column), and gives
+    {output_dir}/{model with / replaced by __}_{withlang or nolang}.parquet, with per pair: lang, deprel,
+    doc_id, language, original_is_a, gold, name_language, logprob_a, logprob_b, answer, correct, model.
+    The prompt itself is not stored (it is in the prompt file). langs: only these languages (for tests).
+    """
+    if parallelize is None:
+        parallelize = torch.cuda.device_count() > 1
+    print(f"GPUs: {torch.cuda.device_count()}, parallelize: {parallelize}", flush=True)
+
+    lm = HFLM(
+        pretrained=model,
+        batch_size=batch_size,
+        max_batch_size=max_batch_size,
+        dtype=dtype,
+        softmax_dtype="float32",
+        parallelize=parallelize,
+    )
+    tokenizer = lm.tokenizer
+    answer_ids = {}
+    for letter in "AB":
+        ids = tokenizer.encode(letter, add_special_tokens=False)
+        assert len(ids) == 1, f"{letter!r} is not a single token: {ids}"
+        answer_ids[letter] = ids
+    os.makedirs(output_dir, exist_ok=True)
+
+    all_scores = []
+    for prompt_file in prompt_files:
+        prompts = pd.read_parquet(prompt_file, columns=PROMPT_COLUMNS)
+        if langs:
+            prompts = prompts[prompts.lang.isin(langs)].reset_index(drop=True)
+        assert prompts.name_language.nunique() == 1, f"{prompt_file} mixes prompts with and without language name"
+        mode = "withlang" if prompts.name_language.iloc[0] else "nolang"
+        print(f"{prompt_file}: {len(prompts)} prompts ({mode})", flush=True)
+
+        # The chat template already starts with BOS, so no special tokens are added. The context and answer
+        # tokens are passed to lm-eval directly: its loglikelihood() would move trailing whitespace of the
+        # context into the continuation. Both answers share the context, which lm-eval then runs only once.
+        texts = [
+            tokenizer.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True, tokenize=False)
+            for p in tqdm(prompts.prompt, desc="chat template")
+        ]
+        print("Example:", repr(texts[0]), flush=True)
+        contexts = tokenizer(texts, add_special_tokens=False)["input_ids"]
+        requests = [((text, letter), context, answer_ids[letter])
+                    for text, context in zip(texts, contexts) for letter in "AB"]
+        logprobs = [logprob for logprob, _ in lm._loglikelihood_tokens(requests)]
+
+        scores = prompts.drop(columns=["prompt"])
+        scores["logprob_a"] = logprobs[0::2]
+        scores["logprob_b"] = logprobs[1::2]
+        scores["answer"] = (scores.logprob_a > scores.logprob_b).map({True: "A", False: "B"})
+        scores["correct"] = scores.answer == scores.gold
+        scores["model"] = model
+        p_ab = (torch.tensor(scores.logprob_a.to_numpy()).exp() + torch.tensor(scores.logprob_b.to_numpy()).exp())
+        print(f"Accuracy ({mode}): {scores.correct.mean():.3f}; mean P(A) + P(B): {p_ab.mean():.3f}", flush=True)
+
+        output_path = os.path.join(output_dir, f"{model.replace('/', '__')}_{mode}.parquet")
+        scores.to_parquet(output_path, index=False)
+        print(f"Saved scores to {output_path}", flush=True)
+        all_scores.append(scores)
+
+    return all_scores

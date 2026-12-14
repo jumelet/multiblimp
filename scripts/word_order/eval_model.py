@@ -5,6 +5,14 @@ See src/eval_lm/word_order.py. Scores are saved to
 
 Example:
   python eval_model.py --model swiss-ai/Apertus-8B-2509 --langs nld deu
+
+With --prompts, an instruction-tuned model gets the forced-choice prompts that Gemini got instead (the
+Gemini results files of eval_lm.google_api, one per mode: with and without the language name), scored by
+the log-probabilities of A and B; see eval_lm.word_order.eval_lm_prompted. Scores are saved to
+{output_dir}/{model}_{withlang or nolang}.parquet. Example:
+  python eval_model.py --model google/gemma-4-31B-it \\
+      --prompts gemini-3.6-flash_withlang.parquet gemini-3.6-flash_nolang.parquet \\
+      --output_dir model_results/word_order_prompted
 """
 
 import argparse
@@ -20,6 +28,13 @@ def main():
     parser.add_argument("--model", help="e.g. swiss-ai/Apertus-8B-2509 or google/gemma-3-27b-pt")
     parser.add_argument("--dataset", default="jumelet/multiblimp-v2")
     parser.add_argument("--langs", nargs="+", default=None, help="e.g. nld deu; defaults to all languages")
+    parser.add_argument(
+        "--prompts",
+        nargs="+",
+        default=None,
+        help="Gemini results files (one per mode) whose prompts to score with the chat template of an "
+        "instruction-tuned model, instead of the direct evaluation",
+    )
     parser.add_argument(
         "--batch_size",
         default="auto:8",
@@ -65,8 +80,20 @@ def main():
         return
 
     print("Importing lm-eval", flush=True)
-    from eval_lm.word_order import eval_lm
+    from eval_lm.word_order import eval_lm, eval_lm_prompted
     print("Imports loaded", flush=True)
+
+    if args.prompts:
+        eval_lm_prompted(
+            model=args.model,
+            prompt_files=args.prompts,
+            output_dir=args.output_dir,
+            langs=args.langs,
+            batch_size=args.batch_size,
+            max_batch_size=args.max_batch_size,
+            dtype=args.dtype,
+        )
+        return
 
     eval_lm(
         model=args.model,
