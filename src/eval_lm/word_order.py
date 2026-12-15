@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 import torch
 from huggingface_hub import snapshot_download
 from lm_eval.api.instance import Instance
@@ -45,14 +46,19 @@ def download_pairs(dataset: str, langs: list[str] | None = None) -> str:
 def load_pairs(dataset: str, langs: list[str] | None = None) -> pd.DataFrame:
     """Download the pair files of the dataset (see download_pairs) and concatenate them.
 
-    doc_id is the position of a pair within its (lang, deprel), in both data/{lang}.parquet
-    and all.parquet, which keep the pairs of a (lang, deprel) in the same order."""
+    doc_id is the position of a pair within its (lang, deprel) in the full dataset, in both
+    data/{lang}.parquet and all.parquet, which keep the pairs of a (lang, deprel) in the same
+    order. A subsample of it (e.g. multiblimp-v2.order-fast) stores the doc_id of each pair in
+    the full dataset as a column, which is kept, so its scores merge with those of the full one."""
     local_dir = Path(download_pairs(dataset, langs))
     paths = [local_dir / f"data/{lang}.parquet" for lang in sorted(langs)] if langs else [local_dir / "all.parquet"]
 
     columns = ["sen_str", "swapped_sen_str", "lang", "deprel"]
+    if "doc_id" in pq.read_schema(paths[0]).names:
+        columns.append("doc_id")
     pairs = pd.concat([pd.read_parquet(path, columns=columns) for path in tqdm(paths)], ignore_index=True)
-    pairs["doc_id"] = pairs.groupby(["lang", "deprel"], sort=False).cumcount()
+    if "doc_id" not in pairs:
+        pairs["doc_id"] = pairs.groupby(["lang", "deprel"], sort=False).cumcount()
     return pairs
 
 
